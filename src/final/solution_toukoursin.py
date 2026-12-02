@@ -419,10 +419,17 @@ def _assign_mma_raw(xh, Ch, H):
     return out
 
 
-def _quant(x):
-    """Symmetric per-row int8: x ~ s * q."""
-    s = x.abs().amax(1).clamp_min(1e-12) / 127.0
-    return torch.round(x / s[:, None]).to(torch.int8), s.float().contiguous()
+def _quant(x, chunk=1 << 20):
+    """Symmetric per-row int8: x ~ s * q. Chunked so the temporaries stay small (about 0.4 GB per chunk)."""
+    n = x.shape[0]
+    q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+    s = torch.empty(n, dtype=torch.float32, device=x.device)
+    for i in range(0, n, chunk):
+        xc = x[i:i + chunk]
+        sc = xc.abs().amax(1).clamp_min(1e-12) / 127.0
+        q[i:i + chunk] = torch.round(xc / sc[:, None]).to(torch.int8)
+        s[i:i + chunk] = sc
+    return q, s
 
 
 def _assign_i8_raw(xq, xs, cq, cs, H):
@@ -494,8 +501,8 @@ def prepare(d, k, device):
     try:
         fit(_RandomStream(max(4 * k, 65536), d, device), k, 0)
         torch.cuda.synchronize(device)
-    except Exception:
-        pass
+    except Exception as e:
+        print("solution_toukoursin: warm-up fit failed:", repr(e)[:200], flush=True)
 
 
 def fit(stream, k, seed):
