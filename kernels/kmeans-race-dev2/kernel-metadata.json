@@ -1,0 +1,20 @@
+{
+ "id": "toukoursin/kmeans-race-dev2",
+ "title": "kmeans race dev2",
+ "code_file": "main.py",
+ "language": "python",
+ "kernel_type": "script",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": false,
+ "competition_sources": [],
+ "dataset_sources": [
+  "valeriiazanina/kmeans-race-kit",
+  "shurangwu/deep-100m"
+ ],
+ "kernel_sources": [
+  "toukoursin/kmeans-race-dev1"
+ ],
+ "model_sources": []
+}
