@@ -28,11 +28,21 @@ CFG = dict(
     batch_law=os.environ.get("KR_BATCH", "default"),   # default | quality | <int>
     alpha_mult=float(os.environ.get("KR_AMULT", "1.0")),
     revive=int(os.environ.get("KR_REVIVE", "1")),
+    revive_every=int(os.environ.get("KR_RE", "4")),
+    revive_thr=float(os.environ.get("KR_RT", "0.05")),
     final_mean=int(os.environ.get("KR_FINAL", "1")),
     assign=os.environ.get("KR_ASSIGN", "torch"),
     amin=float(os.environ.get("KR_AMIN", "0.1")),
     n0=float(os.environ.get("KR_N0", "1.0")),
     final_frac=float(os.environ.get("KR_FFRAC", "1.0")),
+    mode=os.environ.get("KR_MODE", "sample"),          # sample | stream
+    wfrac=float(os.environ.get("KR_W", "0.2")),         # warm-up sample, fraction of n (counted once)
+    wpasses=float(os.environ.get("KR_P", "2.0")),       # passes over the warm-up sample (free in epochs)
+    wbatch=os.environ.get("KR_WB", "default"),
+    famult=float(os.environ.get("KR_FA", "0.0")),       # EMA step during the final full pass (x alpha0 of warm-up end)
+    fbatch=int(os.environ.get("KR_FB", "262144")),
+    fpass=int(os.environ.get("KR_FPASS", "0")),         # stream mode: last epoch = one full_pass (every vector once)
+    fout=os.environ.get("KR_FOUT", "mean"),             # mean | ema | mix
 )
 
 _CU_SRC = r"""
@@ -445,6 +455,93 @@ def _alpha0(n, k, B, T):
 
 
 def fit(stream, k, seed):
+    if CFG["mode"] == "sample":
+        return _fit_sample(stream, k, seed)
+    return _fit_stream(stream, k, seed)
+
+
+def _centroid_inputs(C):
+    if CFG["assign"] == "mma" and _mma_ok():
+        return None, 0.5 * (C * C).sum(1), C.half()
+    CT, H = _prep_centroids(C)
+    return CT, H, None
+
+
+def _fit_sample(stream, k, seed):
+    """Warm-up passes over a random sample (read once), then exactly one shuffled pass over all data.
+    One EMA schedule (cosine) runs across both phases; the result is the exact mean of the final pass."""
+    torch.manual_seed(seed)
+    n, d, dev = stream.n, stream.d, stream.device
+    if CFG["assign"] == "mma":
+        _mma_build(dev)
+    m = int(min(n, max(2 * k, CFG["wfrac"] * n)))
+    P = CFG["wpasses"]
+    Teq = 1.0 + P * m / n                                  # passes of compute, for the scaling laws
+    B = _batch_size(n, k, Teq)
+    a0 = _alpha0(n, k, B, Teq)
+    Xs = stream.sample(m)                                  # m / n epochs
+    Xs = Xs.float() if Xs.dtype != torch.float32 else Xs
+    gen = torch.Generator(device=dev).manual_seed(seed + 1)
+    C = Xs[:k].clone()                                     # random distinct vectors
+    steps_w = int(round(P * m / B))
+    steps_f = int(math.ceil(n / B))
+    steps = steps_w + steps_f
+    N0 = CFG["n0"] * B / k
+    S = C * N0
+    N = torch.full((k,), N0, device=dev, dtype=torch.float32)
+    Sf = torch.zeros_like(C)
+    Nf = torch.zeros(k, device=dev, dtype=torch.float32)
+    s = torch.empty_like(C)
+    cnt = torch.empty(k, device=dev, dtype=torch.float32)
+    ones = torch.ones(B, device=dev, dtype=torch.float32)
+    Xh = Xs.half()
+    perm = torch.randperm(m, device=dev, generator=gen)
+    pos = 0
+    am = CFG["amin"]
+    seen = 0
+    for t in range(steps):
+        alpha = a0 * (am + (1 - am) * 0.5 * (1 + math.cos(math.pi * t / max(1, steps - 1))))
+        if t < steps_w:
+            if pos + B > m:
+                perm = torch.randperm(m, device=dev, generator=gen)
+                pos = 0
+            idx = perm[pos:pos + B]
+            pos += B
+            xf, xh = Xs[idx], Xh[idx]
+        else:
+            if seen >= n:
+                break
+            x = stream.next_batch(min(B, n - seen))
+            seen += int(x.shape[0])
+            xf = x.float() if x.dtype != torch.float32 else x
+            xh = xf.half()
+        CT, H, Ch = _centroid_inputs(C)
+        a = assign(xh, CT, H, Ch)
+        s.zero_().index_add_(0, a, xf)
+        cnt.zero_().index_add_(0, a, ones[:a.shape[0]])
+        if t >= steps_w:
+            Sf += s
+            Nf += cnt
+        S.mul_(1 - alpha).add_(s, alpha=alpha)
+        N.mul_(1 - alpha).add_(cnt, alpha=alpha)
+        if CFG["revive"] and t < steps_w and t % CFG["revive_every"] == CFG["revive_every"] - 1:
+            _revive(S, N, k, B)
+        C = S / N.clamp_min(1e-12)[:, None]
+    while seen < n:                                        # safety: finish the pass
+        x = stream.next_batch(min(B, n - seen))
+        seen += int(x.shape[0])
+        xf = x.float()
+        CT, H, Ch = _centroid_inputs(C)
+        a = assign(xf.half(), CT, H, Ch)
+        Sf.index_add_(0, a, xf)
+        Nf.index_add_(0, a, ones[:a.shape[0]])
+    if CFG["fout"] == "ema":
+        return C
+    nz = Nf > 0
+    return torch.where(nz[:, None], Sf / Nf.clamp_min(1)[:, None], C)
+
+
+def _fit_stream(stream, k, seed):
     torch.manual_seed(seed)
     n, d, dev = stream.n, stream.d, stream.device
     if CFG["assign"] == "mma":
@@ -452,53 +549,66 @@ def fit(stream, k, seed):
     T = CFG["epochs"]
     B = _batch_size(n, k, T)
     a0 = _alpha0(n, k, B, T)
-    steps = max(1, int(round(T * n / B)))
-    final_from = max(0, steps - int(math.ceil(CFG["final_frac"] * n / B)))   # last epoch of batches
+    nb_epoch = int(math.ceil(n / B))
+    if CFG["fpass"]:
+        warm = max(0, int(round((T - 1.0) * n / B)))
+        steps = warm + nb_epoch
+        final_from = warm
+    else:
+        steps = max(1, int(round(T * n / B)))
+        final_from = max(0, steps - int(math.ceil(CFG["final_frac"] * n / B)))
 
     C = stream.sample(k).float().clone()
     N0 = CFG["n0"] * B / k
     N = torch.full((k,), N0, device=dev, dtype=torch.float32)
     S = C * N0
-    Sf = torch.zeros_like(C) if CFG["final_mean"] else None
-    Nf = torch.zeros(k, device=dev, dtype=torch.float32) if CFG["final_mean"] else None
+    Sf = torch.zeros_like(C)
+    Nf = torch.zeros(k, device=dev, dtype=torch.float32)
     s = torch.empty_like(C)
     cnt = torch.empty(k, device=dev, dtype=torch.float32)
-    ones = None
-
+    ones = torch.ones(B, device=dev, dtype=torch.float32)
+    fp = stream.full_pass(B) if CFG["fpass"] else None
+    am = CFG["amin"]
     for t in range(steps):
-        am = CFG["amin"]
         alpha = a0 * (am + (1 - am) * 0.5 * (1 + math.cos(math.pi * t / max(1, steps - 1))))
-        x = stream.next_batch(B)
-        xf = x.float() if x.dtype != torch.float32 else x
-        if CFG["assign"] == "mma" and _mma_ok():
-            Ch = C.half()
-            CT, H = None, 0.5 * (C * C).sum(1)
+        if fp is not None and t >= final_from:
+            x = next(fp, None)
+            if x is None:
+                break
         else:
-            Ch = None
-            CT, H = _prep_centroids(C)
+            x = stream.next_batch(B)
+        xf = x.float() if x.dtype != torch.float32 else x
+        CT, H, Ch = _centroid_inputs(C)
         a = assign(xf.half(), CT, H, Ch)
         s.zero_().index_add_(0, a, xf)
-        if ones is None or ones.shape[0] != a.shape[0]:
-            ones = torch.ones(a.shape[0], device=dev, dtype=torch.float32)
-        cnt.zero_().index_add_(0, a, ones)
-        if Sf is not None and t >= final_from:
+        cnt.zero_().index_add_(0, a, ones[:a.shape[0]])
+        if t >= final_from:
             Sf += s
             Nf += cnt
         S.mul_(1 - alpha).add_(s, alpha=alpha)
         N.mul_(1 - alpha).add_(cnt, alpha=alpha)
-        if CFG["revive"] and t < final_from and t % 4 == 3:
+        if CFG["revive"] and t < final_from and t % CFG["revive_every"] == CFG["revive_every"] - 1:
             _revive(S, N, k, B)
         C = S / N.clamp_min(1e-12)[:, None]
-
-    if Sf is not None:
-        nz = Nf > 0
-        C = torch.where(nz[:, None], Sf / Nf.clamp_min(1)[:, None], C)
-    return C
+    if fp is not None:
+        for x in fp:   # drain (only if the schedule ended early; normally empty)
+            xf = x.float()
+            CT, H, Ch = _centroid_inputs(C)
+            a = assign(xf.half(), CT, H, Ch)
+            Sf.index_add_(0, a, xf)
+            Nf.index_add_(0, a, ones[:a.shape[0]])
+    if not CFG["final_mean"] or CFG["fout"] == "ema":
+        return C
+    nz = Nf > 0
+    Cm = torch.where(nz[:, None], Sf / Nf.clamp_min(1)[:, None], C)
+    if CFG["fout"] == "mix":
+        return 0.5 * (Cm + C)
+    return Cm
 
 
 def _revive(S, N, k, B):
     """Split the biggest clusters into the ones whose running count fell far below average."""
-    thr = 0.05 * B / k
+    thr = CFG["revive_thr"] * B / k
     dead = (N < thr).nonzero().squeeze(1)
     m = int(dead.numel())
     if m == 0:

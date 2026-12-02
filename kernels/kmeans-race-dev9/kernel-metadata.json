@@ -1,0 +1,19 @@
+{
+ "id": "toukoursin/kmeans-race-dev9",
+ "title": "kmeans race dev9",
+ "code_file": "main.py",
+ "language": "python",
+ "kernel_type": "script",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": false,
+ "competition_sources": [],
+ "dataset_sources": [
+  "valeriiazanina/kmeans-race-kit"
+ ],
+ "kernel_sources": [
+  "toukoursin/kmeans-race-dev1"
+ ],
+ "model_sources": []
+}
