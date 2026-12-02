@@ -1,0 +1,19 @@
+{
+ "id": "toukoursin/k-means-race-solution-toukoursin",
+ "title": "k-means race: solution_toukoursin",
+ "code_file": "solution-toukoursin.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": false,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": false,
+ "competition_sources": [],
+ "dataset_sources": [
+  "valeriiazanina/kmeans-race-kit"
+ ],
+ "kernel_sources": [
+  "toukoursin/kmeans-race-prep"
+ ],
+ "model_sources": []
+}

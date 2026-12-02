@@ -31,7 +31,8 @@ CFG = dict(
     revive=int(os.environ.get("KR_REVIVE", "1")),
     revive_every=int(os.environ.get("KR_RE", "4")),
     revive_thr=float(os.environ.get("KR_RT", "0.05")),
-    i8=int(os.environ.get("KR_I8", "2")),           # int8 assign: 0 off, 1 warm-up phase, 2 everywhere
+    i8=int(os.environ.get("KR_I8", "2")),
+    fw=float(os.environ.get("KR_FW", "0")),         # >0: read fw*n once with sample(); warm-up on its first wfrac*n rows; final pass over all of it in memory           # int8 assign: 0 off, 1 warm-up phase, 2 everywhere
 )
 
 _CU_SRC = r"""
@@ -401,7 +402,7 @@ def _mma_build(device):
         xq, xs = _quant(x)
         cq, cs = _quant(C)
         a8 = _assign_i8_raw(xq, xs, cq, cs, H)
-        _MMA["ok8"] = bool((a8.long() == ref).float().mean().item() > 0.9)
+        _MMA["ok8"] = bool((a8.long() == ref).float().mean().item() > 0.97)
     except Exception as e:  # no CuPy / NVRTC: fall back to torch
         _MMA["err"] = repr(e)
     return _MMA["ok"]
@@ -500,11 +501,13 @@ def fit(stream, k, seed):
     n, dev = stream.n, stream.device
     _mma_build(dev)
     m = int(min(n, max(2 * k, CFG["wfrac"] * n)))
+    inmem = CFG["fw"] > 0
+    mf = int(min(n, max(m, CFG["fw"] * n))) if inmem else m
     P = CFG["wpasses"]
     Teq = 1.0 + P * m / n                                  # passes of compute, for the scaling laws
     B = _batch_size(n, k, Teq)
     a0 = _alpha0(n, k, B, Teq)
-    Xs = stream.sample(m)                                  # m / n epochs, read once
+    Xs = stream.sample(mf)                                 # mf / n epochs, read once
     Xs = Xs.float() if Xs.dtype != torch.float32 else Xs
     use8 = CFG["i8"] > 0 and _mma_ok() and _MMA.get("ok8", False) and k % 128 == 0 and stream.d == 96
     Xh = None if (use8 and CFG["i8"] == 2) else Xs.half()
@@ -513,7 +516,8 @@ def fit(stream, k, seed):
     gen = torch.Generator(device=dev).manual_seed(seed + 1)
     C = Xs[:k].clone()                                     # init: k random distinct vectors
     steps_w = int(round(P * m / B))
-    steps = steps_w + int(math.ceil(n / B))
+    nf = mf if inmem else n                                # size of the final exact pass
+    steps = steps_w + int(math.ceil(nf / B))
     N0 = CFG["n0"] * B / k
     S = C * N0
     N = torch.full((k,), N0, device=dev, dtype=torch.float32)
@@ -528,7 +532,7 @@ def fit(stream, k, seed):
         alpha = a0 * (am + (1 - am) * 0.5 * (1 + math.cos(math.pi * t / max(1, steps - 1))))
         if t < steps_w:                                    # phase 1: passes over the sample
             if pos + B > m:
-                perm = torch.randperm(m, device=dev, generator=gen)
+                perm = torch.randperm(m, device=dev, generator=gen)   # warm-up uses the first m rows (a random subset)
                 pos = 0
             idx = perm[pos:pos + B]
             pos += B
@@ -536,6 +540,18 @@ def fit(stream, k, seed):
             xh = Xh[idx] if Xh is not None else None
             if use8:
                 xq, xqs = Xq[idx], Xqs[idx]
+        elif inmem:                                        # phase 2 (in memory): one shuffled pass over all mf rows
+            if seen >= nf:
+                break
+            if seen == 0:
+                fperm = torch.randperm(mf, device=dev, generator=gen)
+            idx = fperm[seen:seen + B]
+            seen += int(idx.shape[0])
+            xf = Xs[idx]
+            if use8 and CFG["i8"] == 2:
+                xq, xqs = Xq[idx], Xqs[idx]
+            else:
+                xh = Xs[idx].half()
         else:                                              # phase 2: one pass over all data
             if seen >= n:
                 break
@@ -562,7 +578,7 @@ def fit(stream, k, seed):
         if CFG["revive"] and t < steps_w and t % CFG["revive_every"] == CFG["revive_every"] - 1:
             _revive(S, N, k, B)
         C = S / N.clamp_min(1e-12)[:, None]
-    while seen < n:                                        # safety: finish the pass
+    while not inmem and seen < n:                          # safety: finish the pass
         x = stream.next_batch(min(B, n - seen))
         seen += int(x.shape[0])
         xf = x.float()
