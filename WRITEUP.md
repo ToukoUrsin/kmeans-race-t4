@@ -14,13 +14,13 @@ Track B was built with the kit's own `prepare_data.py` in my public notebook `km
 
 ## Method
 
-This is e-means as the paper describes it (arXiv:2611.09501), written by hand without its code: each centroid is a running sum S and count N, both decayed every batch (S <- (1-a)S + a*s, N <- (1-a)N + a*n, C = S/N); batch size and starting step a0 from the paper's Table 2 laws (the "knee / 8" batch law, constant 0.0044, not rounded to a power of two: B = 46,722); cosine decay of a to 0.1*a0; dead clusters revived by splitting the largest ones; the output is the paper's last-epoch mean. What I changed:
+This is e-means as the paper describes it (arXiv:2611.09501), written by hand without its code: each centroid is a running sum S and count N, both decayed every batch (`S <- (1-a)S + a*s`, `N <- (1-a)N + a*n`, `C = S/N`); batch size and starting step a0 from the paper's Table 2 laws (the "knee / 8" batch law, constant 0.0044, not rounded to a power of two: B = 46,722); cosine decay of a to `0.1*a0`; dead clusters revived by splitting the largest ones; the output is the paper's last-epoch mean. What I changed:
 
 1. **Every vector is read exactly once.** `stream.sample(n)` returns all n vectors in random order (1 epoch). All passes then run in GPU memory.
 2. **Warm-up on half, finish on all.** Two shuffled EMA passes over a random half (revival on), then one shuffled pass over all n that continues the same schedule and sums the assignments. Compute is 2 assignment passes over n, against 25 for Lloyd@25 (the paper reports 1.4 single-pass epochs for a similar setting).
 3. **An int8 tensor-core assign kernel for the T4** (below).
 
-Initial pseudo-count 1e-4*B/k (a count of 1 gave 4x the error on Track A).
+Initial pseudo-count `1e-4*B/k` (a count of 1 gave 4x the error on Track A).
 
 ## The assign kernel
 
